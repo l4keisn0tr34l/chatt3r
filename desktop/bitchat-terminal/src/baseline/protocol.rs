@@ -12,6 +12,7 @@ pub const ANNOUNCE: u8 = 0x01;
 pub const MESSAGE: u8 = 0x02;
 pub const LEAVE: u8 = 0x03;
 pub const FRAGMENT: u8 = 0x20;
+pub const FILE_TRANSFER: u8 = 0x22;
 const MAX_CONTROL_PAYLOAD: usize = 99; // Preserve the proven uncompressed announcement/leave subset.
 const MAX_FRAME: usize = 16 * 1024;
 const MAX_TEXT_FRAME: usize = 16 + 8 + 8 + 4 + MAX_TEXT_BYTES + 64 + 255;
@@ -377,25 +378,37 @@ pub fn decode_announcement(packet: &Packet) -> Result<(String, VerifyingKey), &'
 
 /// Uses the upstream 0x20 whole-packet fragmentation format, sized per operator limit.
 pub fn frames(packet: &Packet, write_limit: usize) -> Result<Vec<Vec<u8>>, &'static str> {
-    if !(36..=512).contains(&write_limit) {
-        return Err("write limit must be 36..512 characteristic-value bytes");
-    }
     let encoded = packet.encode()?;
-    if encoded.len() <= write_limit {
-        return Ok(vec![encoded]);
-    }
-    let overhead = 14 + 8 + if packet.recipient.is_some() { 8 } else { 0 } + 13;
-    let chunk_size = write_limit
-        .checked_sub(overhead)
-        .filter(|n| *n > 0)
-        .ok_or("write limit too small for fragment header")?;
-    let count = encoded.len().div_ceil(chunk_size);
     let max_parts = if packet.kind == MESSAGE {
         MAX_TEXT_PARTS
     } else {
         256
     };
-    if count > max_parts {
+    fragment_encoded(&encoded, packet, write_limit, max_parts)
+}
+
+/// Split an already-encoded outer packet into unsigned v1 `0x20` frames.
+/// `outer` supplies kind, sender, timestamp, TTL and recipient; its payload is
+/// not read. A packet that fits one write is sent whole.
+pub fn fragment_encoded(
+    encoded: &[u8],
+    outer: &Packet,
+    write_limit: usize,
+    max_parts: usize,
+) -> Result<Vec<Vec<u8>>, &'static str> {
+    if !(36..=512).contains(&write_limit) {
+        return Err("write limit must be 36..512 characteristic-value bytes");
+    }
+    if encoded.len() <= write_limit {
+        return Ok(vec![encoded.to_vec()]);
+    }
+    let overhead = 14 + 8 + if outer.recipient.is_some() { 8 } else { 0 } + 13;
+    let chunk_size = write_limit
+        .checked_sub(overhead)
+        .filter(|n| *n > 0)
+        .ok_or("write limit too small for fragment header")?;
+    let count = encoded.len().div_ceil(chunk_size);
+    if count > max_parts.min(u16::MAX as usize) {
         return Err("too many fragments; increase write limit");
     }
     let id: [u8; 8] = rand::random();
@@ -406,11 +419,11 @@ pub fn frames(packet: &Packet, write_limit: usize) -> Result<Vec<Vec<u8>>, &'sta
             let mut payload = id.to_vec();
             payload.extend((index as u16).to_be_bytes());
             payload.extend((count as u16).to_be_bytes());
-            payload.push(packet.kind);
+            payload.push(outer.kind);
             payload.extend(chunk);
-            let mut fragment = Packet::new(FRAGMENT, packet.sender, packet.timestamp, payload);
-            fragment.ttl = packet.ttl;
-            fragment.recipient = packet.recipient;
+            let mut fragment = Packet::new(FRAGMENT, outer.sender, outer.timestamp, payload);
+            fragment.ttl = outer.ttl;
+            fragment.recipient = outer.recipient;
             fragment.encode()
         })
         .collect()

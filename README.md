@@ -23,7 +23,8 @@ JPEG saves have been verified locally, including a repeat and two larger images.
 | persistent known-phone room | one terminal through setup, waiting and link changes; commands stay usable and submitted text is never queued/replayed. known-phone room/retry checkpoint user-confirmed; draft/history and cancellation covered by PTY tests |
 | known dual-mode phone whose bluez profile hides bitchat | linux `--direct-le` path; bidirectional iphone text user-confirmed, including an offline run |
 | longer text / compression | **16 KiB UTF-8 limit, software-tested**. iPhone → Linux **16,383-byte compressed prose received and authenticated**, with matching local re-encoding. **100/256/1,024-byte numbered ASCII confirmed both ways** earlier; current large Linux → iPhone sends fail. [next physical check](docs/text-formatting-checkpoint.md#next-single-frame-check); native Windows testing deferred |
-| public file receive | opt-in `--receive-files <existing-dir>` on Linux phone link; **four iPhone JPEG saves verified locally**: 3,485 bytes twice with identical hashes, plus 39,907 and 44,478 bytes; all fully decode. user visually confirmed the first image; original-byte/hash comparison unavailable. earlier MTU 517/value 514 and full 504-byte fragments were confirmed; the earlier 46-part image and compressed-fragment behavior still need specific radio evidence. no sending, private files, or general media guarantee |
+| public file receive | opt-in `--receive-files <existing-dir>` on Linux phone link; **four iPhone JPEG saves verified locally**: 3,485 bytes twice with identical hashes, plus 39,907 and 44,478 bytes; all fully decode. user visually confirmed the first image; original-byte/hash comparison unavailable. earlier MTU 517/value 514 and full 504-byte fragments were confirmed; the earlier 46-part image and compressed-fragment behavior still need specific radio evidence. no private files or general media guarantee |
+| public file send | `/send <path>` (≤64 KiB) on the same opt-in Linux phone link. **software-tested only**: matches stock iOS signing/compression/fragment layout in tests; no phone has shown a sent file yet. see [file-send-checkpoint](docs/file-send-checkpoint.md) |
 | private/encrypted messages | not supported yet |
 | windows → stock iphone text | user-confirmed on native windows; reverse direction not separately confirmed |
 | linux ↔ windows pc text | **user-confirmed two-way signed public text over BLE** on the stock service with phone Bluetooth off **and** desktop-only service with phone Bluetooth on throughout; a simultaneous phone-on console transcript was not retained |
@@ -216,13 +217,19 @@ finding a service uuid isn't enough: wait for a peer announcement. in debug mode
 look for `connected and subscribed` before testing messages. logs can include
 public text, nicknames, and peer ids; review them before sharing.
 
-## can i send files from iphone?
+## can i send files?
 
 small public images can be received with opt-in `--receive-files <existing-dir>`
 on a Linux phone link. four iPhone JPEG saves fully decode locally; the first
 was visually confirmed by the user. files use random `.bin` names and are not
 automatically opened. see [the file evidence](docs/file-transfer-audit.md).
-there's no `/send` command, private-file receive or general media guarantee.
+
+the other way, `/send <path>` shares a public file (up to 64 KiB) from that
+same `--receive-files` session. it's built to match what stock iOS expects and
+passes software tests, but **no phone has shown a chatt3r-sent file yet**:
+[file-send-checkpoint](docs/file-send-checkpoint.md) has the test. files are
+public plaintext to everyone nearby; only the basename is sent. no private
+files or delivery receipts.
 
 the upstream binary envelope supports filenames, mime types, pdfs, and generic
 bytes. that doesn't prove the stock app has an arbitrary-file picker: the ui we
@@ -304,8 +311,10 @@ procedure is in [docs/linux-iphone-test.md](docs/linux-iphone-test.md).
    are now observed; exact encoded assembly sizes and compression flags were
    not retained. compare with known sender bytes when available. plain
    text MTU remains 185. see [file-transfer-audit](docs/file-transfer-audit.md).
-   no file sending, private files, arbitrary file picker or delivery receipts
-   are implemented.
+   private files, arbitrary file picker and delivery receipts aren't
+   implemented. **public file sending** (`/send`) is software-tested and
+   waiting on its first phone check; see
+   [file-send-checkpoint](docs/file-send-checkpoint.md).
 
 mesh, speed optimizations, and a gui come later. working direct transfers first.
 

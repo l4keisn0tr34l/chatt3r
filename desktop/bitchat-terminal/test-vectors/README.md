@@ -47,3 +47,16 @@ byte identity with Apple's Compression framework or an executed Swift/
 Android cross-check. The pure `file_wire` module authenticates these *wire*
 bytes against a caller-supplied key but does not decompress, admit a sender,
 or pass files into the BLE chat.
+
+`outbound-file-v2.json` is what **chatt3r's own sender** emits
+(`file_wire.rs:encode_signed`) for fixed public test keys, headers and
+synthetic content: a tiny file, a 4,096-byte JPEG-shaped high-entropy file
+(left uncompressed by the diversity gate), and three compressible files
+(700, 6,000 and 60,000 bytes). each case has the decoded TLV, the
+canonical signing preimage and the wire bytes, in the same field names as
+`public-text-long.json`, so the macOS stock BitFoundation check can consume
+it. `cargo test --lib` fails if the sender's output drifts from it and
+re-derives each preimage independently from the decoded TLV. Python zlib
+level 5 and `cryptography` Ed25519 reproduce every case. regenerate only for
+an intentional sender change: `cargo test --lib -- --ignored write_outbound_file_fixture`.
+this is not radio evidence or a phone receipt.

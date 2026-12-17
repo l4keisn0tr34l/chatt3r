@@ -3,6 +3,28 @@
 for a copy-paste codex-cli prompt and the next physical protocol checkpoint, see
 [codex-cli-handoff.md](codex-cli-handoff.md).
 
+current candidate (2026-12-18): **public file sending, software-tested, not
+radio-verified**. the user asked for file sharing as the priority. receive
+already worked (four iPhone JPEGs), so this adds the missing sender: `/send
+<path>` (≤64 KiB) on the opt-in Linux direct-LE `--receive-files` link
+(MTU 517). `file_wire.rs:encode_signed` builds a signed v2 `0x22` with TTL 7
+and no recipient. it signs the preimage stock iOS rebuilds from the decoded
+TLV; `text_payload.rs:canonical_deflate` now holds the one Swift compression
+rule. `protocol.rs:fragment_encoded` emits the 504-byte v1 `0x20` layout the
+phone itself used. photo TLVs fail the diversity gate, so they're sent
+uncompressed and don't depend on Apple zlib identity. other link modes refuse
+`/send`; nothing is queued or resent, and a failed train stops at the failed
+frame. text paths, MTUs, roles and discovery are unchanged. evidence: sender
+reproduces the independent `file-wire-v2.json` frame byte-for-byte; an
+independent iOS-style re-encoder verifies signatures; the new
+`outbound-file-v2.json` is locked and agrees with Python zlib/Ed25519; the
+loopback receiver saves identical bytes; PTY covers `/send` busy, waiting and
+success. the separate 16 KiB outbound text failure matches the stock
+16,000-character display guard (v1.7.1 `ChatPublicConversationCoordinator.swift:457`), not fragmentation.
+Windows-target check/clippy passed with a stubbed C compiler (no mingw on
+this laptop; check never links). stop at
+[the first phone file check](file-send-checkpoint.md#next-physical-check).
+
 tooling checkpoint (2026-11-10): **reproducible text samples; production code
 unchanged**. `python3 tests/text-samples.py /tmp/chatt3r-text-check --write-limit 182`
 exports eight exact-byte synthetic samples and prints expected decoded/wire/

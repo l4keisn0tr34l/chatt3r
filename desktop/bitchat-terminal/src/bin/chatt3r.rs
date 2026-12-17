@@ -17,7 +17,11 @@ mod ui;
 #[path = "../baseline/windows_gatt.rs"]
 mod windows_gatt;
 
-use bitchat_poc::{file_store::IncomingFiles, file_wire::FileWire};
+use bitchat_poc::{
+    file_packet::{FilePayload, MAX_FILE_BYTES},
+    file_store::IncomingFiles,
+    file_wire::FileWire,
+};
 use btleplug::api::{
     BDAddr, Central, CentralEvent, CharPropFlags, Characteristic, Manager as _, Peripheral as _,
     ScanFilter, ValueNotification, WriteType,
@@ -26,13 +30,15 @@ use btleplug::platform::{Adapter, Manager, Peripheral};
 use discovery::{Evidence, FreshScan, ProbeOrder};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use futures::{stream::BoxStream, StreamExt};
-use protocol::{Packet, Reassembler, ANNOUNCE, FRAGMENT, LEAVE, MAX_TEXT_BYTES, MESSAGE};
+use protocol::{
+    Packet, Reassembler, ANNOUNCE, FILE_TRANSFER, FRAGMENT, LEAVE, MAX_TEXT_BYTES, MESSAGE,
+};
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::time::{sleep, timeout, Duration, Instant};
 use uuid::Uuid;
@@ -92,10 +98,10 @@ Usage: chatt3r --write-limit <bytes> [--name <nickname>] [--debug]\n\
        chatt3r --direct-le <phone-address> [--wait-for-peer] [--debug] (linux LE-only link)\n\
 --write-limit: operator-provided characteristic value limit, NOT measured MTU (36..512).\n\
 --scan-seconds: scan window length; Linux chat keeps scanning, --scan-only ends after one window.\n\
---receive-files <existing-dir>: opt-in small public file receive on Linux phone link; saves .bin only.\n\
-Public text up to 16384 UTF-8 bytes (16 KiB; phone confirmed through 1024 bytes, larger text pending). No confidentiality, DMs, file sending or relaying.\n\
+--receive-files <existing-dir>: opt-in small public files on the Linux phone link; saves .bin only and enables /send.\n\
+Public text up to 16384 UTF-8 bytes (16 KiB; phone confirmed through 1024 bytes, larger text pending). No confidentiality, DMs or relaying.\n\
 For phone mode keep stock BitChat open on iPhone in its public room; desktop mode needs Windows --host.\n\
-Commands: /peers, /announce, /quit. Ctrl-C / Ctrl-D exit. Run without sudo first.\n\
+Commands: /peers, /announce, /send <path> (public file up to 64 KiB, with --receive-files), /quit. Ctrl-C / Ctrl-D exit. Run without sudo first.\n\
 Quiet by default; --debug shows BLE diagnostics. Nicknames are colored per peer.\n\
 Arrow keys edit/recall input; incoming messages preserve your draft. Multiline paste stays one draft; Enter sends. NO_COLOR disables colors."
                 );
@@ -368,6 +374,22 @@ impl LinkWriter<'_> {
             LinkWriter::Test(_) => Ok(configured),
         }
     }
+    /// Outgoing files reuse the fragment layout stock iOS itself emitted on
+    /// this hardware (504-byte values), only on a link negotiated for it.
+    fn file_limit(&self) -> Option<usize> {
+        let value_limit = match self {
+            // btleplug cannot report the negotiated MTU; the Windows host is
+            // desktop-only and has no file path yet.
+            LinkWriter::BlueZ(_, _) => 0,
+            #[cfg(target_os = "linux")]
+            LinkWriter::Direct(link) => link.max_value(),
+            #[cfg(windows)]
+            LinkWriter::WindowsHost(_) => 0,
+            #[cfg(test)]
+            LinkWriter::Test(_) => FILE_WRITE_LIMIT,
+        };
+        (value_limit >= FILE_WRITE_LIMIT).then_some(FILE_WRITE_LIMIT)
+    }
     fn wait_for_announcement(&self) -> bool {
         #[cfg(windows)]
         {
@@ -451,6 +473,17 @@ async fn send(
         packet.is_compressed(),
         frames.len()
     ))?;
+    send_frames(writer, frames, packet.kind == MESSAGE, output).await
+}
+
+/// Submit frames in order and stop at the first failure. A later frame is
+/// never written after an earlier one fails, and nothing is retried.
+async fn send_frames(
+    writer: &LinkWriter<'_>,
+    frames: Vec<Vec<u8>>,
+    report: bool,
+    output: &ui::Output,
+) -> Result<()> {
     let total = frames.len();
     let started = Instant::now();
     for (index, frame) in frames.into_iter().enumerate() {
@@ -459,7 +492,7 @@ async fn send(
             .map_err(|_| link_failure("BLE write timed out; delivery is unknown"))?
             .map_err(|e| link_failure(write_error_message(&e.to_string())))?;
         sleep(Duration::from_millis(20)).await;
-        if packet.kind == MESSAGE && (index + 1).is_multiple_of(32) && index + 1 < total {
+        if report && (index + 1).is_multiple_of(32) && index + 1 < total {
             output.diagnostic(&format!(
                 "[tx-progress] frames_submitted={}/{total} elapsed_ms={}",
                 index + 1,
@@ -467,13 +500,117 @@ async fn send(
             ))?;
         }
     }
-    if packet.kind == MESSAGE {
+    if report {
         output.diagnostic(&format!(
             "[tx-complete] frames_submitted={total}/{total} elapsed_ms={} delivery=unconfirmed",
             started.elapsed().as_millis()
         ))?;
     }
     Ok(()) // GATT success is not a remote message delivery acknowledgement.
+}
+
+/// Stock iOS public-file fragment value: 469-byte chunk + 13-byte fragment
+/// prefix + 22-byte v1 header, as observed from the phone on radio.
+const FILE_WRITE_LIMIT: usize = 504;
+
+/// A local file chosen by `/send`, before signing. Only the basename goes on
+/// the wire: the TLV is broadcast in plaintext to every nearby peer.
+fn load_outgoing_file(argument: &str) -> std::result::Result<FilePayload, String> {
+    let argument = argument.trim();
+    let unquoted = ['"', '\'']
+        .into_iter()
+        .find_map(|q| {
+            argument
+                .strip_prefix(q)
+                .and_then(|rest| rest.strip_suffix(q))
+        })
+        .unwrap_or(argument);
+    if unquoted.is_empty() {
+        return Err("usage: /send <path-to-file>".into());
+    }
+    let path = match unquoted.strip_prefix("~/") {
+        Some(rest) => dirs::home_dir()
+            .ok_or("cannot resolve ~ without a home directory")?
+            .join(rest),
+        None => PathBuf::from(unquoted),
+    };
+    let describe =
+        |e: std::io::Error| format!("cannot read {}: {e}", display(&path.to_string_lossy()));
+    let meta = std::fs::metadata(&path).map_err(describe)?;
+    if !meta.is_file() {
+        return Err(format!(
+            "{} is not a regular file",
+            display(&path.to_string_lossy())
+        ));
+    }
+    if meta.len() == 0 || meta.len() > MAX_FILE_BYTES as u64 {
+        return Err(format!(
+            "files must be 1..{MAX_FILE_BYTES} bytes; {} is {} bytes",
+            display(&path.to_string_lossy()),
+            meta.len()
+        ));
+    }
+    let mut content = Vec::with_capacity(meta.len() as usize);
+    use std::io::Read;
+    std::fs::File::open(&path)
+        .and_then(|file| {
+            file.take(MAX_FILE_BYTES as u64 + 1)
+                .read_to_end(&mut content)
+        })
+        .map_err(describe)?;
+    if content.is_empty() || content.len() > MAX_FILE_BYTES {
+        return Err("file changed size while reading; not sent".into());
+    }
+    Ok(FilePayload {
+        file_name: outgoing_name(&path),
+        mime_type: Some(sniff_mime(&content).into()),
+        content,
+    })
+}
+
+fn outgoing_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy();
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    let mut end = name.len().min(255);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    (end > 0).then(|| name[..end].to_owned())
+}
+
+/// MIME from content, never from the extension: stock iOS rejects a type
+/// whose magic bytes disagree, and treats anything else as a generic file.
+fn sniff_mime(content: &[u8]) -> &'static str {
+    if content.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if content.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if content.starts_with(b"GIF87a") || content.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if content.len() >= 12 && content.starts_with(b"RIFF") && &content[8..12] == b"WEBP" {
+        "image/webp"
+    } else if content.starts_with(b"%PDF-") {
+        "application/pdf"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Sign and fragment a public file for the current link. Errors here are
+/// local (nothing was written); transport errors come from `send_frames`.
+fn file_frames(
+    file: &FilePayload,
+    local: [u8; 8],
+    signing: &SigningKey,
+    limit: usize,
+) -> std::result::Result<(Vec<Vec<u8>>, usize, bool), &'static str> {
+    let timestamp = now_ms();
+    let wire = bitchat_poc::file_wire::encode_signed(file, local, timestamp, signing)?;
+    let compressed = wire[11] & 0x04 != 0;
+    let mut outer = Packet::new(FILE_TRANSFER, local, timestamp, Vec::new());
+    outer.version = 2;
+    let frames = protocol::fragment_encoded(&wire, &outer, limit, 256)?;
+    Ok((frames, wire.len(), compressed))
 }
 
 struct Receiver {
@@ -1027,6 +1164,17 @@ async fn scan_ready_peer(
     }
 }
 
+const UNSUPPORTED_COMMAND: &str = "Unsupported command; use /peers, /announce, /send <path>, /quit";
+
+/// `/send <path>` on one line. Multiline paste always stays chat text.
+fn file_command(line: &str) -> Option<&str> {
+    if line.contains('\n') {
+        return None;
+    }
+    let rest = line.strip_prefix("/send")?;
+    (rest.is_empty() || rest.starts_with(' ')).then_some(rest)
+}
+
 // A peripheral has no reason to notify on a link until the central has sent
 // a validated peer announcement. The established phone-client path stays eager.
 fn can_announce(wait_for_peer: bool, known_peers: usize) -> bool {
@@ -1088,7 +1236,10 @@ impl Room {
                         }
                         "/announce" => self.output.line("Waiting for a connection; nothing announced.")?,
                         "" => {},
-                        _ if line.starts_with('/') => self.output.line("Unsupported command; use /peers, /announce, /quit")?,
+                        _ if file_command(&line).is_some() => self.output.line(if link_available {
+                            "BLE write in progress; file was not sent or queued."
+                        } else { "Waiting for a connection; file was not sent or queued." })?,
+                        _ if line.starts_with('/') => self.output.line(UNSUPPORTED_COMMAND)?,
                         _ => self.output.line(if link_available {
                             "BLE write in progress; message was not sent or queued."
                         } else { "Waiting for a connection; message was not sent or queued." })?,
@@ -1181,7 +1332,7 @@ async fn chat_session(
     ))?;
     receiver.begin_session(local);
     if let Some(directory) = &options.receive_files {
-        output.line(&format!("Receive-only files enabled: small signed public files saved as .bin in {} (no auto-open)", display(&directory.to_string_lossy())))?;
+        output.line(&format!("Public files enabled: incoming signed files saved as .bin in {} (no auto-open); /send <path> shares a file with everyone nearby", display(&directory.to_string_lossy())))?;
     }
     let mut initial_announce = Packet::new(ANNOUNCE, local, now_ms(), announce_payload.clone());
     initial_announce.sign(&signing)?;
@@ -1201,7 +1352,11 @@ async fn chat_session(
     } else if options.debug {
         output.diagnostic("[host] waiting for a signed peer announcement before notifying")?;
     }
-    output.line("/peers · /announce · /quit")?;
+    output.line(if writer.file_limit().is_some() {
+        "/peers · /announce · /send <path> · /quit"
+    } else {
+        "/peers · /announce · /quit"
+    })?;
     let mut announce_tick = tokio::time::interval(Duration::from_secs(15));
     announce_tick.tick().await; // Schedule later announcements in 15s.
     let mut link_tick = tokio::time::interval(Duration::from_secs(2));
@@ -1232,8 +1387,46 @@ async fn chat_session(
                         continue;
                     }
                     "/announce" => { announce_tick.reset_immediately(); continue; }
-                    _ if line.starts_with('/') && !line.contains('\n') => { output.line("Unsupported command; use /peers, /announce, /quit")?; continue; }
+                    _ if file_command(&line).is_some() => {}
+                    _ if line.starts_with('/') && !line.contains('\n') => { output.line(UNSUPPORTED_COMMAND)?; continue; }
                     _ => {}
+                }
+                if let Some(argument) = file_command(&line) {
+                    if receiver.peers.is_empty() { output.line("Waiting for a peer announcement; file not sent.")?; continue; }
+                    let Some(file_limit) = writer.file_limit() else {
+                        output.line("File sending needs the Linux phone link started with --receive-files <existing-dir>, which negotiates the larger ATT MTU. File not sent.")?;
+                        continue;
+                    };
+                    let file = match load_outgoing_file(argument) {
+                        Ok(file) => file,
+                        Err(error) => { output.line(&format!("File not sent: {error}"))?; continue; }
+                    };
+                    let (frames, wire_bytes, compressed) = match file_frames(&file, local, &signing, file_limit) {
+                        Ok(planned) => planned,
+                        Err(error) => { output.line(&format!("File not sent: {error}"))?; continue; }
+                    };
+                    let label = display(file.file_name.as_deref().unwrap_or("file"));
+                    output.line(&format!(
+                        "Sending {label} ({} bytes, {}) as {} BLE frames…",
+                        file.content.len(),
+                        file.mime_type.as_deref().unwrap_or("?"),
+                        frames.len()
+                    ))?;
+                    output.diagnostic(&format!(
+                        "[tx] type=0x22 payload_bytes={} wire_bytes={wire_bytes} compressed={compressed} frames={} file_limit={file_limit}",
+                        file.content.len(),
+                        frames.len()
+                    ))?;
+                    match room.write(send_frames(&writer, frames, true, &output), receiver, persistent).await {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(()),
+                        Err(error) => {
+                            output.line(&format!("File {label} was interrupted; delivery is unknown and it will not be resent."))?;
+                            return Err(error);
+                        }
+                    }
+                    output.line(&format!("[{}] file {label} submitted; delivery unconfirmed — check the other screen.", output.own()))?;
+                    continue;
                 }
                 if receiver.peers.is_empty() { output.line("Waiting for a peer announcement. Check the other peer is running, then resend.")?; continue; }
                 if line.len() > MAX_TEXT_BYTES { output.line(&format!("Limit: {MAX_TEXT_BYTES} UTF-8 bytes; got {} bytes. Shorten the message.", line.len()))?; continue; }
@@ -1326,7 +1519,7 @@ fn retry_direct_session(wait: bool, result: &Result<()>) -> bool {
 
 #[cfg(target_os = "linux")]
 fn file_frame_fits(value_limit: usize) -> bool {
-    value_limit >= 504 // observed iPhone public-file fragment, not a general size guarantee
+    value_limit >= FILE_WRITE_LIMIT // observed iPhone public-file fragment, not a general size guarantee
 }
 
 #[cfg(target_os = "linux")]
@@ -1962,18 +2155,36 @@ mod tests {
         .await
         .unwrap();
         let mut assemblies = Reassembler::default();
-        let packets: Vec<_> = link
-            .writes
-            .borrow()
-            .iter()
-            .filter_map(|wire| assemblies.accept(Packet::decode(wire).unwrap()).unwrap())
-            .collect();
+        let mut file_parts = file_fragments::FileFragments::default();
+        let mut files = Vec::new();
+        let mut packets = Vec::new();
+        for wire in link.writes.borrow().iter() {
+            if let Some(part) = file_fragments::decode_file_candidate(wire).unwrap() {
+                files.extend(file_parts.accept(&part).unwrap());
+            } else if let Some(packet) = assemblies.accept(Packet::decode(wire).unwrap()).unwrap() {
+                packets.push(packet);
+            }
+        }
         let messages: Vec<_> = packets
             .iter()
             .filter(|packet| packet.kind == MESSAGE)
             .collect();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].payload, b"fresh text");
+        // The PTY driver ran `/send pty-photo.jpg` from its scratch directory
+        // once, while connected; the busy/waiting attempts wrote nothing.
+        assert_eq!(files.len(), 1);
+        let sent = FileWire::parse(&files[0]).unwrap();
+        let signer = packets
+            .iter()
+            .rev()
+            .find(|packet| packet.kind == ANNOUNCE && packet.sender == sent.sender)
+            .map(|packet| protocol::decode_announcement(packet).unwrap().1)
+            .unwrap();
+        let file = sent.decode_verified(&signer).unwrap();
+        assert_eq!(file.file_name.as_deref(), Some("pty-photo.jpg"));
+        assert_eq!(file.mime_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(file.content, std::fs::read("pty-photo.jpg").unwrap());
 
         // Cancellation drops a pending transport operation rather than waiting
         // for its timeout: the same cancellation boundary as fragmented writes.
@@ -2560,6 +2771,186 @@ mod tests {
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         fs::remove_file(saved).unwrap();
         fs::remove_dir(directory).unwrap();
+    }
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "chatt3r-{label}-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        directory
+    }
+
+    #[test]
+    fn outgoing_file_uses_stock_fragment_layout_and_loops_back_through_receiver() {
+        use std::fs;
+        let directory = scratch_dir("tx-loopback");
+        let output = ui::Output::plain(false);
+        let key = SigningKey::from_bytes(&[0x24; 32]);
+        let noise = [7; 32];
+        let sender = protocol::peer_id(&noise);
+        let mut rx = Receiver::new([8; 8]);
+        rx.incoming_files = Some(IncomingFiles::new(&directory).unwrap());
+        let mut announce = Packet::new(
+            ANNOUNCE,
+            sender,
+            now_ms(),
+            protocol::announcement("laptop", &noise, &key.verifying_key()).unwrap(),
+        );
+        announce.sign(&key).unwrap();
+        rx.receive(&announce.encode().unwrap(), &output).unwrap();
+        // Shape of the observed 39,907-byte phone JPEG: high byte diversity,
+        // so stock Swift's canonical encoding leaves it uncompressed.
+        let mut content = vec![0xff, 0xd8, 0xff, 0xe0];
+        content.extend((0..39_903).map(|_| rand::random::<u8>()));
+        let file = FilePayload {
+            file_name: Some(String::from("photo.jpg")),
+            mime_type: Some(sniff_mime(&content).into()),
+            content: content.clone(),
+        };
+        let (frames, wire_bytes, compressed) =
+            file_frames(&file, sender, &key, FILE_WRITE_LIMIT).unwrap();
+        assert!(!compressed);
+        assert_eq!(frames.len(), wire_bytes.div_ceil(469));
+        assert!((80..=90).contains(&frames.len()));
+        for (index, frame) in frames.iter().enumerate() {
+            if index + 1 < frames.len() {
+                assert_eq!(frame.len(), FILE_WRITE_LIMIT);
+            }
+            let part = Packet::decode(frame).unwrap();
+            assert_eq!(
+                (
+                    part.version,
+                    part.kind,
+                    part.ttl,
+                    part.signature,
+                    part.recipient
+                ),
+                (1, FRAGMENT, 7, None, None)
+            );
+            assert_eq!(
+                u16::from_be_bytes(part.payload[8..10].try_into().unwrap()) as usize,
+                index
+            );
+            assert_eq!(
+                u16::from_be_bytes(part.payload[10..12].try_into().unwrap()) as usize,
+                frames.len()
+            );
+            assert_eq!(part.payload[12], FILE_TRANSFER);
+        }
+        // Reverse order, as a link could reorder; nothing saves until whole.
+        for frame in frames.iter().rev() {
+            rx.receive(frame, &output).unwrap();
+        }
+        let saved: Vec<_> = fs::read_dir(&directory).unwrap().collect();
+        assert_eq!(saved.len(), 1);
+        let path = saved[0].as_ref().unwrap().path();
+        assert_eq!(fs::read(&path).unwrap(), content);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(directory).unwrap();
+
+        // The whole first-transfer budget stays within the 256-fragment cap.
+        let largest = FilePayload {
+            file_name: Some("x".repeat(255)),
+            mime_type: Some("application/octet-stream".into()),
+            content: (0..MAX_FILE_BYTES).map(|_| rand::random()).collect(),
+        };
+        let (frames, _, _) = file_frames(&largest, sender, &key, FILE_WRITE_LIMIT).unwrap();
+        assert!(frames.len() <= 256 && frames.iter().all(|f| f.len() <= FILE_WRITE_LIMIT));
+        let over = FilePayload {
+            content: vec![0; MAX_FILE_BYTES + 1],
+            ..largest
+        };
+        assert!(file_frames(&over, sender, &key, FILE_WRITE_LIMIT).is_err());
+    }
+
+    #[test]
+    fn send_command_reads_bounded_local_files_and_puts_only_the_basename_on_the_wire() {
+        use std::fs;
+        assert_eq!(file_command("/send a.jpg"), Some(" a.jpg"));
+        assert_eq!(file_command("/send"), Some(""));
+        assert_eq!(file_command("/sender"), None);
+        assert_eq!(file_command("/send a\nb"), None); // multiline paste stays text
+        assert_eq!(file_command("send a"), None);
+        assert!(load_outgoing_file("").unwrap_err().contains("usage"));
+
+        assert_eq!(sniff_mime(&[0xff, 0xd8, 0xff, 0xdb]), "image/jpeg");
+        assert_eq!(sniff_mime(b"\x89PNG\r\n\x1a\n...."), "image/png");
+        assert_eq!(sniff_mime(b"GIF89a.."), "image/gif");
+        assert_eq!(sniff_mime(b"RIFF\0\0\0\0WEBPVP8 "), "image/webp");
+        assert_eq!(sniff_mime(b"%PDF-1.7"), "application/pdf");
+        assert_eq!(sniff_mime(b"hello"), "application/octet-stream");
+        // An extension never overrides content: iOS checks magic bytes.
+        assert_eq!(sniff_mime(b"not really a jpeg"), "application/octet-stream");
+
+        let directory = scratch_dir("tx-load");
+        let photo = directory.join("holiday photo.jpg");
+        fs::write(&photo, [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]).unwrap();
+        for argument in [
+            photo.to_string_lossy().into_owned(),
+            format!("  \"{}\"  ", photo.display()),
+            format!("'{}'", photo.display()),
+        ] {
+            let file = load_outgoing_file(&argument).unwrap();
+            assert_eq!(file.file_name.as_deref(), Some("holiday photo.jpg"));
+            assert_eq!(file.mime_type.as_deref(), Some("image/jpeg"));
+            assert_eq!(file.content.len(), 7);
+        }
+        let empty = directory.join("empty");
+        fs::write(&empty, []).unwrap();
+        let large = directory.join("large");
+        fs::write(&large, vec![0; MAX_FILE_BYTES + 1]).unwrap();
+        let exact = directory.join("exact");
+        fs::write(&exact, vec![0; MAX_FILE_BYTES]).unwrap();
+        assert!(load_outgoing_file(&empty.to_string_lossy()).is_err());
+        assert!(load_outgoing_file(&large.to_string_lossy())
+            .unwrap_err()
+            .contains("65536"));
+        assert_eq!(
+            load_outgoing_file(&exact.to_string_lossy())
+                .unwrap()
+                .content
+                .len(),
+            MAX_FILE_BYTES
+        );
+        assert!(load_outgoing_file(&directory.to_string_lossy())
+            .unwrap_err()
+            .contains("not a regular file"));
+        assert!(load_outgoing_file(&directory.join("missing").to_string_lossy()).is_err());
+        assert_eq!(
+            outgoing_name(Path::new("/home/someone/private/dir/a\u{1b}[31mb.png")).as_deref(),
+            Some("a[31mb.png")
+        );
+        let long = format!("{}é.bin", "x".repeat(254));
+        let trimmed = outgoing_name(Path::new(&long)).unwrap();
+        assert!(trimmed.len() <= 255 && trimmed.starts_with("xxx"));
+        for path in [photo, empty, large, exact] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_file_write_stops_the_train_without_resending() {
+        let output = ui::Output::plain(false);
+        let key = SigningKey::from_bytes(&[0x24; 32]);
+        let file = FilePayload {
+            file_name: Some("a.bin".into()),
+            mime_type: Some("application/octet-stream".into()),
+            content: (0..5000).map(|_| rand::random()).collect(),
+        };
+        let (frames, _, _) = file_frames(&file, [3; 8], &key, FILE_WRITE_LIMIT).unwrap();
+        assert!(frames.len() > 5);
+        let link = TestLink {
+            writes: Default::default(),
+            fail_after: 4,
+        };
+        let writer = LinkWriter::Test(&link);
+        assert_eq!(writer.file_limit(), Some(FILE_WRITE_LIMIT));
+        let result = send_frames(&writer, frames.clone(), true, &output).await;
+        assert!(result.unwrap_err().is::<LinkFailure>());
+        assert_eq!(*link.writes.borrow(), frames[..4].to_vec());
     }
 
     #[test]

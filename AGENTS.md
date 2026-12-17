@@ -64,8 +64,12 @@ what has shipped. prefer observed results and current code over old roadmaps.
   repeated receive and larger decoded content are now observed. encoded
   outer-frame sizes were not retained. the earlier 46-part image and
   compressed-fragment behavior still need specific radio evidence. default text
-  stays at 185. no file sending, private files,
-  general media compatibility, or receipts.
+  stays at 185. no private files, general media compatibility, or receipts.
+- **public file send** (`/send <path>`, ≤64 KiB) on the same opt-in Linux
+  direct-LE file link is **software-tested, not radio-verified**: signed v2
+  `0x22` with Swift's canonical compression rule, 504-byte v1 `0x20` frames.
+  next gate is a phone showing a sent 3,485-byte then 39,907-byte JPEG; see
+  `docs/file-send-checkpoint.md`. do not raise limits or add resend.
   keep backend-specific BLE code separate from the shared signed packet/chat
   layer. do not replay a possibly delivered user message on reconnect. BLE
   write success is not a delivery receipt.

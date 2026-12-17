@@ -8,6 +8,7 @@ import pty
 import select
 import struct
 import subprocess
+import tempfile
 import termios
 import time
 
@@ -30,9 +31,12 @@ def run_case(test, *, no_color=False, exit_key=None, module="ui::tests", recover
     env.pop("NO_COLOR", None)
     if no_color:
         env["NO_COLOR"] = "1"
+    # The room case sends a synthetic JPEG-tagged file from a scratch directory.
+    scratch = tempfile.TemporaryDirectory(prefix="chatt3r-pty-")
+    (Path(scratch.name) / "pty-photo.jpg").write_bytes(b"\xff\xd8\xff\xe0" + os.urandom(3000))
     proc = subprocess.Popen(
         [binary, "--exact", f"{module}::{test}", "--ignored", "--nocapture", "--test-threads=1"],
-        stdin=slave, stdout=slave, stderr=slave, env=env,
+        stdin=slave, stdout=slave, stderr=slave, env=env, cwd=scratch.name,
     )
     data = b""
     typed = completed = False
@@ -46,13 +50,16 @@ def run_case(test, *, no_color=False, exit_key=None, module="ui::tests", recover
         (b"test: link lost; same room waiting", b"ft\r"),
         (b"Waiting for a connection; message was not sent or queued", b"/peers\r"),
         (b"0 nearby peers", b"/announce\r"),
-        (b"nothing announced", b"/quit\r"),
+        (b"nothing announced", b"/send pty-photo.jpg\r"),
+        (b"Waiting for a connection; file was not sent or queued", b"/quit\r"),
         (b"iphone is nearby", b"/peers\r"),
         (b"1 nearby peers", b"fresh text\r"),
-        (b"[you] fresh text", b"/quit\r"),
+        (b"[you] fresh text", b"/send pty-photo.jpg\r"),
+        (b"pty-photo.jpg submitted; delivery unconfirmed", b"/quit\r"),
         (b"test: blocked write", b"/peers\r"),
         (b"1 nearby peers", b"/announce\r"),
-        (b"Will announce after", b"busy text\r"),
+        (b"Will announce after", b"/send pty-photo.jpg\r"),
+        (b"BLE write in progress; file was not sent or queued", b"busy text\r"),
         (b"BLE write in progress; message was not sent or queued", exit_key),
     ]
     if scan:
@@ -136,6 +143,7 @@ def run_case(test, *, no_color=False, exit_key=None, module="ui::tests", recover
         proc.wait()
         os.close(master)
         os.close(slave)
+        scratch.cleanup()
 
 
 run_case("incoming_output_preserves_draft")

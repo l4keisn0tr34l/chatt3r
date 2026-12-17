@@ -16,13 +16,11 @@ fn length_width(version: u8) -> Result<usize, &'static str> {
     }
 }
 
-/// Match Swift's threshold, whole-payload byte-diversity gate and requirement
-/// that raw DEFLATE alone be smaller than the source (before the size prefix).
-pub fn compress_text(payload: &[u8], version: u8) -> Result<Option<Vec<u8>>, &'static str> {
-    let width = length_width(version)?;
-    if payload.len() > MAX_TEXT_BYTES {
-        return Err("public text exceeds 16384-byte budget");
-    }
+/// Swift `BinaryProtocol.encode` decision for any packet type: threshold,
+/// whole-payload byte-diversity gate, then raw DEFLATE only if strictly
+/// smaller. Callers bound the payload size. Swift verifies a canonical
+/// re-encoding of the decoded payload, so these exact bytes must match.
+pub fn canonical_deflate(payload: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
     if payload.len() < COMPRESSION_THRESHOLD {
         return Ok(None);
     }
@@ -33,16 +31,24 @@ pub fn compress_text(payload: &[u8], version: u8) -> Result<Option<Vec<u8>>, &'s
     if unique.iter().filter(|present| **present).count() * 10 >= payload.len().min(256) * 9 {
         return Ok(None);
     }
-    // Swift verifies a canonical re-encoding of the decoded payload. A valid
-    // DEFLATE stream from another encoder is insufficient: its bytes must match.
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(5));
     encoder
         .write_all(payload)
-        .map_err(|_| "text compression failed")?;
-    let compressed = encoder.finish().map_err(|_| "text compression failed")?;
-    if compressed.len() >= payload.len() {
-        return Ok(None);
+        .map_err(|_| "payload compression failed")?;
+    let compressed = encoder.finish().map_err(|_| "payload compression failed")?;
+    Ok((compressed.len() < payload.len()).then_some(compressed))
+}
+
+/// Match Swift's threshold, whole-payload byte-diversity gate and requirement
+/// that raw DEFLATE alone be smaller than the source (before the size prefix).
+pub fn compress_text(payload: &[u8], version: u8) -> Result<Option<Vec<u8>>, &'static str> {
+    let width = length_width(version)?;
+    if payload.len() > MAX_TEXT_BYTES {
+        return Err("public text exceeds 16384-byte budget");
     }
+    let Some(compressed) = canonical_deflate(payload)? else {
+        return Ok(None);
+    };
     let mut wire = if width == 2 {
         (payload.len() as u16).to_be_bytes().to_vec()
     } else {
