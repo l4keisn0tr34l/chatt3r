@@ -20,7 +20,9 @@ independent iOS-style re-encoder verifies signatures; the new
 `outbound-file-v2.json` is locked and agrees with Python zlib/Ed25519; the
 loopback receiver saves identical bytes; PTY covers `/send` busy, waiting and
 success. the separate 16 KiB outbound text failure matches the stock
-16,000-character display guard (v1.7.1 `ChatPublicConversationCoordinator.swift:457`), not fragmentation.
+16,000-character display guard (v1.7.1 `ChatPublicConversationCoordinator.swift:457`); that is a
+source finding, not a phone trace. no outbound train above 5 frames is radio-proven
+yet, so the 86-frame photo send is the first real multi-fragment outbound test.
 Windows-target check/clippy passed with a stubbed C compiler (no mingw on
 this laptop; check never links). stop at
 [the first phone file check](file-send-checkpoint.md#next-physical-check).

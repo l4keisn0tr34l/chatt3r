@@ -48,7 +48,9 @@ paste is always chat text, never a command.
 - **compressible files** (text, logs, some PDFs) do depend on it. Python zlib
   reproduces our outbound bytes, and the macOS stock-codec CI has already
   matched this zlib configuration for compressed text up to 16 KiB. a file
-  case for that CI is in `test-vectors/outbound-file-v2.json`.
+  fixture shaped for that check is in `test-vectors/outbound-file-v2.json`,
+  but it has **not** been run there yet (the Swift test is on an unmerged
+  branch and reads only the text fixture).
 - **fragments** copy the layout the phone itself sent on this hardware:
   469-byte chunk + 13-byte fragment prefix + 22-byte v1 header = 504 bytes.
   that is under iOS's 1,280-byte fragment cap and within the observed
@@ -112,6 +114,9 @@ delivery receipts. GATT write success is not delivery.
    (8 frames). does it appear in the iPhone public chat?
 5. if yes, send the 39,907-byte one (86 frames).
 6. optional: a small `.txt` (compressed path, shows as a generic file).
+
+no outbound train above 5 frames is radio-proven yet, so the 86-frame send is
+new ground. the pinned iOS source shows no inbound write rate limiter.
 
 report: whether the phone showed each file, and the `[tx]` and
 `[tx-complete] frames_submitted=… elapsed_ms=…` lines. don't share device
